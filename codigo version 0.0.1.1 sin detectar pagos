@@ -1,0 +1,204 @@
+from flask import Flask, request
+from twilio.twiml.messaging_response import MessagingResponse
+import gspread
+from google.oauth2.service_account import Credentials
+from datetime import datetime
+import os
+import json
+
+# =========================
+# APP
+# =========================
+app = Flask(__name__)
+
+# =========================
+# GOOGLE SHEETS CONFIG
+# =========================
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive"
+]
+
+if "GOOGLE_CREDENTIALS" not in os.environ:
+    raise RuntimeError("GOOGLE_CREDENTIALS no está configurada")
+
+creds_dict = json.loads(os.environ["GOOGLE_CREDENTIALS"])
+
+creds = Credentials.from_service_account_info(
+    creds_dict,
+    scopes=SCOPES
+)
+
+gc = gspread.authorize(creds)
+sheet = gc.open("Chatbot_Escolares").sheet1
+
+# =========================
+# MEMORIA EN RAM
+# =========================
+usuarios = {}
+
+# =========================
+# HELPERS
+# =========================
+def buscar_fila_por_telefono(telefono):
+    registros = sheet.get_all_records()
+    for index, fila in enumerate(registros, start=2):
+        if fila["telefono"] == telefono:
+            return index, fila
+    return None, None
+
+# =========================
+# WHATSAPP WEBHOOK
+# =========================
+@app.route("/whatsapp", methods=["POST"])
+def whatsapp():
+    from_number = request.form.get("From", "")
+    body = request.form.get("Body", "").strip()
+    texto = body.lower()
+
+    resp = MessagingResponse()
+
+    # Inicializar usuario
+    if from_number not in usuarios:
+        usuarios[from_number] = {
+            "estado": "inicio",
+            "tipo_constancia": "",
+            "nombre": "",
+            "matricula": ""
+        }
+
+    user = usuarios[from_number]
+
+    # =========================
+    # INICIO
+    # =========================
+    if texto == "hola":
+        user["estado"] = "menu"
+        resp.message(
+            "👋 Bienvenido a *Servicios Escolares*\n\n"
+            "Elige el tipo de constancia:\n"
+            "1️⃣ Constancia de estudios\n"
+            "2️⃣ Constancia con calificaciones\n"
+            "3️⃣ Constancia de no adeudo"
+        )
+
+    # =========================
+    # SELECCIÓN CONSTANCIA
+    # =========================
+    elif user["estado"] == "menu" and texto in ["1", "2", "3"]:
+        tipos = {
+            "1": "Constancia de estudios",
+            "2": "Constancia con calificaciones",
+            "3": "Constancia de no adeudo"
+        }
+
+        user["tipo_constancia"] = tipos[texto]
+        user["estado"] = "pedir_nombre"
+        resp.message("✍️ Escribe tu *nombre completo*:")
+
+    # =========================
+    # PEDIR NOMBRE
+    # =========================
+    elif user["estado"] == "pedir_nombre":
+        user["nombre"] = body
+        user["estado"] = "pedir_matricula"
+        resp.message("📘 Escribe tu *matrícula*:")
+
+    # =========================
+    # PEDIR MATRÍCULA
+    # =========================
+    elif user["estado"] == "pedir_matricula":
+        user["matricula"] = body
+
+        sheet.append_row([
+            from_number,
+            "pendiente",
+            user["tipo_constancia"],
+            user["nombre"],
+            user["matricula"],
+            "",
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ])
+
+        usuarios[from_number] = {
+            "estado": "inicio",
+            "tipo_constancia": "",
+            "nombre": "",
+            "matricula": ""
+        }
+
+        resp.message(
+            "✅ *Solicitud registrada*\n\n"
+            "📄 Tipo: {}\n"
+            "👤 Nombre: {}\n"
+            "🎓 Matrícula: {}\n\n"
+            "⏳ Será revisada por Servicios Escolares.\n\n"
+            "🕐 Cuando esté lista, escribe:\n"
+            "👉 *procede*"
+            .format(
+                user["tipo_constancia"],
+                user["nombre"],
+                user["matricula"]
+            )
+        )
+
+    # =========================
+    # VERIFICAR ESTADO
+    # =========================
+    elif texto == "procede":
+        fila_num, fila = buscar_fila_por_telefono(from_number)
+
+        if not fila:
+            resp.message("❌ No se encontró ninguna solicitud activa.")
+        elif fila["estado"].lower() != "procede":
+            resp.message(
+                "⏳ Tu solicitud aún está en revisión.\n"
+                "Por favor intenta más tarde."
+            )
+        else:
+            usuarios[from_number]["estado"] = "menu_pago"
+            resp.message(
+                "✅ *Solicitud aprobada*\n\n"
+                "Selecciona tu método de pago:\n"
+                "1️⃣ Transferencia\n"
+                "2️⃣ Pago en banco"
+            )
+
+    # =========================
+    # MÉTODO DE PAGO
+    # =========================
+    elif user["estado"] == "menu_pago" and texto == "1":
+        resp.message(
+            "💳 *Transferencia bancaria*\n\n"
+            "CLABE: 0625800171332167\n"
+            "Banco: AFIRME\n"
+            "Beneficiario: Universidad Pedro de Gante\n\n"
+            "📌 Concepto:\n"
+            "Nombre + Matrícula\n\n"
+            "📸 Envía la *captura del pago* por este chat."
+        )
+
+    elif user["estado"] == "menu_pago" and texto == "2":
+        resp.message(
+            "🏦 *Pago en banco*\n\n"
+            "Puedes acudir al banco y proporcionar los siguientes datos:\n\n"
+            "CLABE: 0625800171332167\n"
+            "Banco: AFIRME\n"
+            "Beneficiario: Universidad Pedro de Gante\n\n"
+            "📸 Envía la *foto del comprobante* por este chat."
+        )
+
+    # =========================
+    # DEFAULT
+    # =========================
+    else:
+        resp.message("❌ Opción no válida. Escribe *hola* para iniciar.")
+
+    return str(resp)
+
+# =========================
+# RUN (RENDER)
+# =========================
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
